@@ -1,0 +1,20 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: defect-acceptance-platform:latest
+    container_name: defect-acceptance-platform
+    ports:
+      - "8000:8000"
+    environment:
+      # 模拟时钟节拍（秒/模拟分钟）；调大可放慢自动节拍，用手动 tick 控制
+      APP_TICK_SECONDS: "1"
+      APP_DB_PATH: /data/app.db
+      APP_FRONTEND_DIST: /app/frontend/dist
+    volumes:
+      - platform-data:/data
+    restart: unless-stopped
+
+volumes:
+  platform-data:
