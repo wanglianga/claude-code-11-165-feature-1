@@ -6,6 +6,7 @@ import time
 
 from .db import SessionLocal, clock, TICK_SECONDS
 from .services import runner
+from .services import maintenance as svc_maint
 
 
 class TickWorker(threading.Thread):
@@ -23,6 +24,7 @@ class TickWorker(threading.Thread):
             try:
                 clock.tick()
                 runner.schedule(db)
+                svc_maint.schedule(db)
             except Exception as exc:  # 节拍异常不致死循环
                 db.rollback()
                 print(f"[worker] tick error: {exc!r}")

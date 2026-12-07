@@ -118,3 +118,73 @@ class InstallIn(BaseModel):
 
 class ClockTickIn(BaseModel):
     minutes: int = 1
+
+
+# --- 维护分支修复办理 ----------------------------------------------------------
+
+class BackportPreviewIn(BaseModel):
+    line_id: int
+    target_change_ref: str
+
+
+class BackportRequestIn(BaseModel):
+    line_id: int
+    target_change_ref: str
+    delivery_kind: str  # minimum | full_group
+    requested_changes: list[str] = Field(default_factory=list)
+    group_id: int | None = None
+    defect_id: int | None = None
+
+
+class MaintenanceBuildIn(BaseModel):
+    request_id: int
+
+
+class MaintenanceQaIn(BaseModel):
+    build_id: int
+
+
+class MaintenanceApproveIn(BaseModel):
+    note: str = ""
+
+
+class MaintenanceInstallIn(BaseModel):
+    build_id: int
+    target_customer: str
+    # 留空则取维护线版本
+    target_version: str | None = None
+    delay_minutes: int = 0
+    returned_build_no: str | None = None
+    force_fail: bool = False
+
+
+class BaselineUpgradeIn(BaseModel):
+    line_id: int
+    new_included_changes: list[str] = Field(default_factory=list)
+    component_summary: dict[str, str] = Field(default_factory=dict)
+    reason: str = ""
+
+
+class IncompatibleDeclareIn(BaseModel):
+    line_id: int
+    change_ref: str
+    note: str = ""
+
+
+class GroupWithdrawIn(BaseModel):
+    record_id: int
+    reason: str = ""
+
+
+class LineAbandonIn(BaseModel):
+    line_id: int
+    reason: str = ""
+
+
+class FaultIn(BaseModel):
+    build_id: int
+    note: str = ""
+
+
+class TraceIn(BaseModel):
+    change_ref: str

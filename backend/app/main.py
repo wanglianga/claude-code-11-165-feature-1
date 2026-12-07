@@ -23,6 +23,7 @@ from .services import builds as svc_builds
 from .services import qa as svc_qa
 from .services import runner
 from .services import release as svc_release
+from .services import maintenance as svc_maint
 from .services.common import log
 
 app = FastAPI(title="软件缺陷与验收构建协作平台", version="1.0.0")
@@ -99,6 +100,7 @@ def manual_tick(data: s.ClockTickIn, db: Session = Depends(get_db),
     for _ in range(data.minutes):
         clock.tick()
         timeline.extend(runner.schedule(db))
+        timeline.extend(svc_maint.schedule(db))
     log(db, "clock", f"{user.name} 手动推进 {data.minutes} 模拟分钟至 {clock.now()}",
         user.id, {"notes": timeline})
     db.commit()
@@ -409,6 +411,234 @@ def list_events(db: Session = Depends(get_db), user: m.User = Depends(current_us
     rows = db.execute(select(m.EventLog).order_by(
         m.EventLog.id.desc()).limit(limit)).scalars().all()
     return [ser.event_dict(db, e) for e in reversed(rows)]
+
+
+# --- 维护分支修复办理 ----------------------------------------------------------
+
+@app.get("/api/maintenance/lines")
+def maint_lines(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    rows = db.execute(select(m.MaintenanceLine).order_by(m.MaintenanceLine.id)).scalars().all()
+    return [ser.line_brief(db, x) for x in rows]
+
+
+@app.get("/api/maintenance/lines/{line_id}/board")
+def maint_board(line_id: int, defect_id: int | None = None,
+                db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    line = _get(m.MaintenanceLine, line_id, db)
+    return svc_maint.line_board(db, line, defect_id)
+
+
+@app.get("/api/maintenance/repo")
+def maint_repo(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    changes = db.execute(select(m.RepoChange).order_by(m.RepoChange.id)).scalars().all()
+    groups = db.execute(select(m.PatchGroup).order_by(m.PatchGroup.id)).scalars().all()
+    records = db.execute(select(m.PatchGroupRecord).order_by(
+        m.PatchGroupRecord.id)).scalars().all()
+    return {
+        "changes": [{"change_ref": c.change_ref, "title": c.title, "kind": c.kind,
+                     "requires": list(c.requires), "conflicts_with": list(c.conflicts_with)}
+                    for c in changes],
+        "groups": [{"id": g.id, "group_ref": g.group_ref, "name": g.name,
+                    "members": list(g.members)} for g in groups],
+        "group_records": [{"id": r.id, "group_id": r.group_id, "line_id": r.line_id,
+                           "state": r.state, "evidence_note": r.evidence_note,
+                           "withdrawn_reason": r.withdrawn_reason,
+                           "created_at": r.created_at, "withdrawn_at": r.withdrawn_at}
+                          for r in records],
+    }
+
+
+@app.post("/api/maintenance/preview")
+def maint_preview(data: s.BackportPreviewIn, db: Session = Depends(get_db),
+                  user: m.User = Depends(current_user)):
+    try:
+        return svc_maint.preview_dependencies(db, user, data.line_id, data.target_change_ref)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+
+
+@app.post("/api/maintenance/backports", status_code=201)
+def maint_backport(data: s.BackportRequestIn, db: Session = Depends(get_db),
+                   user: m.User = Depends(current_user)):
+    try:
+        req = svc_maint.submit_request(db, user, data)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.backport_request_dict(db, req)
+
+
+@app.get("/api/maintenance/backports")
+def maint_list_backports(line_id: int | None = None, db: Session = Depends(get_db),
+                         _: m.User = Depends(current_user)):
+    stmt = select(m.BackportRequest).order_by(m.BackportRequest.id)
+    if line_id is not None:
+        stmt = stmt.where(m.BackportRequest.line_id == line_id)
+    return [ser.backport_request_dict(db, r) for r in db.execute(stmt).scalars().all()]
+
+
+@app.post("/api/maintenance/builds", status_code=201)
+def maint_build(data: s.MaintenanceBuildIn, db: Session = Depends(get_db),
+                user: m.User = Depends(current_user)):
+    try:
+        b = svc_maint.create_maintenance_build(db, user, data.request_id)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.maintenance_build_dict(db, b)
+
+
+@app.get("/api/maintenance/builds")
+def maint_list_builds(line_id: int | None = None, db: Session = Depends(get_db),
+                      _: m.User = Depends(current_user)):
+    stmt = select(m.MaintenanceBuild).order_by(m.MaintenanceBuild.id)
+    if line_id is not None:
+        stmt = stmt.where(m.MaintenanceBuild.line_id == line_id)
+    return [ser.maintenance_build_dict(db, b) for b in db.execute(stmt).scalars().all()]
+
+
+@app.post("/api/maintenance/qa-runs", status_code=201)
+def maint_qa_run(data: s.MaintenanceQaIn, db: Session = Depends(get_db),
+                 user: m.User = Depends(current_user)):
+    try:
+        r = svc_maint.create_qa_run(db, user, data.build_id)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.maintenance_qa_run_dict(db, r)
+
+
+@app.get("/api/maintenance/qa-runs")
+def maint_list_qa_runs(line_id: int | None = None, db: Session = Depends(get_db),
+                       _: m.User = Depends(current_user)):
+    stmt = select(m.MaintenanceQaRun).order_by(m.MaintenanceQaRun.id)
+    if line_id is not None:
+        stmt = stmt.where(m.MaintenanceQaRun.line_id == line_id)
+    return [ser.maintenance_qa_run_dict(db, r) for r in db.execute(stmt).scalars().all()]
+
+
+@app.post("/api/maintenance/builds/{build_id}/approve")
+def maint_approve(build_id: int, data: s.MaintenanceApproveIn,
+                  db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    try:
+        b = svc_maint.approve_maintenance_build(db, user, build_id, data.note)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.maintenance_build_dict(db, b)
+
+
+@app.post("/api/maintenance/installations", status_code=201)
+def maint_install(data: s.MaintenanceInstallIn, db: Session = Depends(get_db),
+                  user: m.User = Depends(current_user)):
+    try:
+        inst = svc_maint.request_installation(db, user, data)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.maintenance_installation_dict(db, inst)
+
+
+@app.get("/api/maintenance/installations")
+def maint_list_installs(line_id: int | None = None, db: Session = Depends(get_db),
+                        _: m.User = Depends(current_user)):
+    stmt = select(m.MaintenanceInstallation).order_by(m.MaintenanceInstallation.id)
+    if line_id is not None:
+        stmt = stmt.where(m.MaintenanceInstallation.line_id == line_id)
+    return [ser.maintenance_installation_dict(db, i)
+            for i in db.execute(stmt).scalars().all()]
+
+
+@app.post("/api/maintenance/baseline-upgrade", status_code=201)
+def maint_baseline_upgrade(data: s.BaselineUpgradeIn, db: Session = Depends(get_db),
+                           user: m.User = Depends(current_user)):
+    try:
+        rev = svc_maint.upgrade_baseline(
+            db, user, data.line_id, data.new_included_changes,
+            data.component_summary, data.reason)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return {"id": rev.id, "line_id": rev.line_id, "seq": rev.seq,
+            "included_changes": rev.included_changes, "reason": rev.reason}
+
+
+@app.post("/api/maintenance/declare-incompatible", status_code=201)
+def maint_declare_incompatible(data: s.IncompatibleDeclareIn,
+                               db: Session = Depends(get_db),
+                               user: m.User = Depends(current_user)):
+    try:
+        c = svc_maint.declare_incompatible(db, user, data.line_id, data.change_ref, data.note)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return {"id": c.id, "line_id": c.line_id, "change_ref": c.change_ref,
+            "adaptation_no": c.adaptation_no, "state": c.state, "note": c.note}
+
+
+@app.post("/api/maintenance/group-records/withdraw", status_code=201)
+def maint_withdraw_group(data: s.GroupWithdrawIn, db: Session = Depends(get_db),
+                         user: m.User = Depends(current_user)):
+    try:
+        rec = svc_maint.withdraw_group_record(db, user, data.record_id, data.reason)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return {"id": rec.id, "state": rec.state, "withdrawn_reason": rec.withdrawn_reason}
+
+
+@app.post("/api/maintenance/lines/abandon", status_code=201)
+def maint_abandon(data: s.LineAbandonIn, db: Session = Depends(get_db),
+                  user: m.User = Depends(current_user)):
+    try:
+        line = svc_maint.abandon_line(db, user, data.line_id, data.reason)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.line_brief(db, line)
+
+
+@app.post("/api/maintenance/faults", status_code=201)
+def maint_fault(data: s.FaultIn, db: Session = Depends(get_db),
+                user: m.User = Depends(current_user)):
+    try:
+        entry = svc_maint.register_fault(db, user, data.build_id, data.note)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return entry
+
+
+@app.get("/api/maintenance/trace/{change_ref}")
+def maint_trace(change_ref: str, db: Session = Depends(get_db),
+                _: m.User = Depends(current_user)):
+    return svc_maint.trace_change(db, change_ref)
+
+
+@app.post("/api/maintenance/support-report")
+def maint_support_report(line_id: int, defect_id: int, db: Session = Depends(get_db),
+                         user: m.User = Depends(current_user)):
+    try:
+        return svc_maint.support_line_report(db, user, line_id, defect_id)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+
+
+@app.get("/api/maintenance/protocol")
+def maint_protocol(_: m.User = Depends(current_user)):
+    return {
+        "name": "维护分支修复办理协议（本地模拟仓库，不读真实 Git）",
+        "rules": [
+            "每条维护线有独立不可变基线、接口允许变更声明、自己的构建/QA/安装；主线通过不能代旧线通过",
+            "回移三项硬检查：依赖齐全（漏必需前置即拒）、互斥/接口冲突、基线兼容（回移中基线升级即阻断）",
+            "最小集合：每个拆出改动一份组合适配证明 + 3 项指定回归；客户只收本缺陷修复与必需前置",
+            "完整补丁组：凭有效组兼容记录免组合取证，但 6 项指定回归一项不少，组记录不是零测试",
+            "每个 QA 条目 2 模拟分钟：最小集合 2 证明(4)+3 回归(6)=10；完整组 6 回归=12",
+            "维护构建不可变且带各线适配号；独立 QA 在该线构建上从零跑，实际装入匹配后才回告旧版报告",
+            "新故障按维护构建清单里真实包含的改动追溯到具体构建与已安装目标，不按版本名或主线父子关系猜",
+            "维护线放弃支持时未安装申请关闭，既有用户报告保留未修解释",
+        ],
+        "sample": {
+            "defect_fix": "F", "prerequisite": "P", "full_group": ["P", "F", "Q", "R"],
+            "minimum_set": ["P", "F"],
+            "minimum": {"proof_items": 2, "proof_minutes": 4,
+                        "regression_items": 3, "regression_minutes": 6,
+                        "customer_receives": 2, "total_qa_minutes": 10},
+            "full_group_delivery": {"proof_items": 0, "proof_minutes": 0,
+                                    "regression_items": 6, "regression_minutes": 12,
+                                    "customer_receives": 4, "total_qa_minutes": 12},
+        },
+    }
 
 
 # --- 前端静态资源（构建后挂载） -----------------------------------------------

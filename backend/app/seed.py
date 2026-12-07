@@ -23,6 +23,7 @@ def seed() -> None:
             m.User(name="quinn", display_name="QA Quinn", role="qa", customer=None),
             m.User(name="rita", display_name="发布员 Rita", role="release", customer=None),
             m.User(name="sam", display_name="客服 Sam", role="support", customer=None),
+            m.User(name="mara", display_name="维护负责人 Mara", role="maintainer", customer=None),
         ]
         db.add_all(users)
         db.flush()
@@ -59,9 +60,96 @@ def seed() -> None:
             m.EnvironmentSlot(name="SLOT-3"),
         ])
 
+        _seed_maintenance(db, users, product)
+
         db.commit()
     finally:
         db.close()
+
+
+def _seed_maintenance(db, users: list, product) -> None:
+    """维护分支演示基线：两条维护线 + 模拟仓库 P/F/Q/R + 接口/适配/补丁组记录。"""
+    mara = next(u for u in users if u.name == "mara")
+
+    # 两条维护线（旧版本支持流），均有自己的不可变基线 seq=1
+    line_23 = m.MaintenanceLine(
+        key="L-2.3", name="2.3.x 维护线", product_id=product.id, version="2.3.0",
+        owner_id=mara.id, state="active", baseline_seq=1, created_at=0)
+    line_22 = m.MaintenanceLine(
+        key="L-2.2", name="2.2.x 维护线", product_id=product.id, version="2.2.0",
+        owner_id=mara.id, state="active", baseline_seq=1, created_at=0)
+    db.add_all([line_23, line_22])
+    db.flush()
+
+    db.add_all([
+        m.MaintenanceBaseline(
+            line_id=line_23.id, seq=1,
+            component_summary={"core": "2.3.0-core.9", "renderer": "1.7.0"},
+            included_changes=[], effective_from=0, reason="2.3.x 初始不可变基线"),
+        m.MaintenanceBaseline(
+            line_id=line_22.id, seq=1,
+            component_summary={"core": "2.2.0-core.5", "renderer": "1.6.4"},
+            included_changes=[], effective_from=0, reason="2.2.x 初始不可变基线"),
+    ])
+
+    # 本地模拟仓库改动目录：F 必需 P；完整组 P/F/Q/R；Q/R 为其他界面改进
+    repo = [
+        m.RepoChange(change_ref="P", title="渲染器前置加固（F 的必需前置）",
+                     kind="prerequisite", requires=[], conflicts_with=[], created_at=1),
+        m.RepoChange(change_ref="F", title="导出报表移动端崩溃修复（本缺陷修复）",
+                     kind="defect-fix", requires=["P"], conflicts_with=[], created_at=2),
+        m.RepoChange(change_ref="Q", title="导出界面改版（其他界面改进）",
+                     kind="ui-improvement", requires=[],
+                     conflicts_with=["iface-legacy-export"], created_at=3),
+        m.RepoChange(change_ref="R", title="报表列表筛选增强（其他界面改进）",
+                     kind="ui-improvement", requires=[], conflicts_with=[], created_at=4),
+    ]
+    db.add_all(repo)
+
+    # 负责人声明各线支持的接口及允许变更
+    db.add_all([
+        m.LineInterface(line_id=line_23.id, iface_ref="iface-export",
+                        name="2.3 导出接口", allowed_changes=["P", "F", "Q", "R"]),
+        m.LineInterface(line_id=line_23.id, iface_ref="iface-report",
+                        name="2.3 报表查询接口", allowed_changes=["P", "F", "R"]),
+        m.LineInterface(line_id=line_22.id, iface_ref="iface-export",
+                        name="2.2 导出接口", allowed_changes=["P", "F", "R"]),
+        # 2.2 仍保留旧导出接口；Q 与该接口互斥 → 完整组在 2.2 不适用
+        m.LineInterface(line_id=line_22.id, iface_ref="iface-legacy-export",
+                        name="2.2 旧版导出接口（冻结）", allowed_changes=["P", "F"]),
+    ])
+
+    # 同一改动在两条线有不同的维护适配号（演示“同一 F 不同维护适配号”）
+    db.add_all([
+        m.ChangeCompatibility(line_id=line_23.id, change_ref="P",
+                              adaptation_no="2.3-P1", state="compatible",
+                              note="前置加固在 2.3 直接适配"),
+        m.ChangeCompatibility(line_id=line_23.id, change_ref="F",
+                              adaptation_no="2.3-F1", state="compatible",
+                              note="本缺陷修复在 2.3 的适配号"),
+        m.ChangeCompatibility(line_id=line_23.id, change_ref="Q",
+                              adaptation_no="2.3-Q1", state="compatible", note=""),
+        m.ChangeCompatibility(line_id=line_23.id, change_ref="R",
+                              adaptation_no="2.3-R1", state="compatible", note=""),
+        m.ChangeCompatibility(line_id=line_22.id, change_ref="P",
+                              adaptation_no="2.2-P3", state="compatible",
+                              note="旧渲染器需要额外垫片，适配号不同"),
+        m.ChangeCompatibility(line_id=line_22.id, change_ref="F",
+                              adaptation_no="2.2-F7", state="compatible",
+                              note="同一 F 在 2.2 的适配号与 2.3 不同"),
+        m.ChangeCompatibility(line_id=line_22.id, change_ref="R",
+                              adaptation_no="2.2-R2", state="compatible", note=""),
+    ])
+
+    # 完整补丁组与“兼容环境已验证”的组记录（2.3 有效；2.2 因 Q 冲突不建记录）
+    group = m.PatchGroup(group_ref="G-PFQR", name="导出修复完整补丁组",
+                         members=["P", "F", "Q", "R"], created_at=5)
+    db.add(group)
+    db.flush()
+    db.add(m.PatchGroupRecord(
+        group_id=group.id, line_id=line_23.id, state="valid",
+        evidence_note="已在 2.3 兼容环境整组验证：保 P/F/Q/R 组内关系，可免组合取证",
+        created_at=6))
 
 
 if __name__ == "__main__":
